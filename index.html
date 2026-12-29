@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Видео-чат</title>
+  <style>
+    body { max-width: 900px; margin: 30px auto; padding: 0 16px;
+      font: 16px Arial, sans-serif; background: #111827; color: white; }
+    .videos { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    video { width: 100%; min-height: 220px; background: black; border-radius: 12px; }
+    button { margin: 12px 8px 0 0; padding: 10px 16px; cursor: pointer; }
+    #status { min-height: 24px; }
+  </style>
+</head>
+<body>
+  <h1>Видео-чат</h1>
+  <p>Демо для взрослых пользователей. Не сообщай незнакомцам личные данные.</p>
+  <label><input id="adult" type="checkbox"> Мне 18 лет или больше</label>
+  <p id="status">Подтверди возраст, чтобы начать.</p>
+
+  <div class="videos">
+    <video id="local" autoplay muted playsinline></video>
+    <video id="remote" autoplay playsinline></video>
+  </div>
+
+  <button id="start">Начать поиск</button>
+  <button id="next" disabled>Следующий</button>
+  <button id="report" disabled>Пожаловаться</button>
+  <button id="stop" disabled>Отключиться</button>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const localVideo = document.querySelector("#local");
+    const remoteVideo = document.querySelector("#remote");
+    const statusEl = document.querySelector("#status");
+    const adult = document.querySelector("#adult");
+    const startBtn = document.querySelector("#start");
+    const nextBtn = document.querySelector("#next");
+    const reportBtn = document.querySelector("#report");
+    const stopBtn = document.querySelector("#stop");
+
+    let localStream = null;
+    let peer = null;
+    let pendingCandidates = [];
+
+    function closePeer() {
+      if (peer) peer.close();
+      peer = null;
+      pendingCandidates = [];
+      remoteVideo.srcObject = null;
+    }
+
+    function makePeer() {
+      closePeer();
+      peer = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+      });
+
+      localStream.getTracks().forEach(track => peer.addTrack(track, localStream));
+      peer.ontrack = event => remoteVideo.srcObject = event.streams[0];
+      peer.onicecandidate = event => {
+        if (event.candidate) {
+          socket.emit("signal", { type: "candidate", candidate: event.candidate });
+        }
+      };
+    }
+
+    async function startSearch() {
+      if (!adult.checked) {
+        statusEl.textContent = "Отметь, что тебе 18 лет или больше.";
+        return;
+      }
+
+      try {
+        if (!localStream) {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            video: true, audio: true
+          });
+          localVideo.srcObject = localStream;
+        }
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+        statusEl.textContent = "Ищем собеседника…";
+        socket.emit("find-partner");
+      } catch (error) {
+        statusEl.textContent = "Не получилось включить камеру или микрофон.";
+        console.error(error);
+      }
+    }
+
+    socket.on("waiting", () => statusEl.textContent = "Ожидаем собеседника…");
+    socket.on("ready-next", startSearch);
+
+    socket.on("matched", async ({ initiator }) => {
+      statusEl.textContent = "Собеседник найден.";
+      nextBtn.disabled = false;
+      reportBtn.disabled = false;
+      makePeer();
+
+      if (initiator) {
+        const offer = await peer.createOffer();
+        await peer.setLocalDescription(offer);
+        socket.emit("signal", { type: "offer", description: peer.localDescription });
+      }
+    });
+
+    socket.on("signal", async data => {
+      try {
+        if (!peer) makePeer();
+
+        if (data.type === "offer") {
+          await peer.setRemoteDescription(data.description);
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          socket.emit("signal", { type: "answer", description: peer.localDescription });
+        } else if (data.type === "answer") {
+          await peer.setRemoteDescription(data.description);
+        } else if (data.type === "candidate") {
+          if (peer.remoteDescription) {
+            await peer.addIceCandidate(data.candidate);
+          } else {
+            pendingCandidates.push(data.candidate);
+          }
+        }
+
+        if (peer.remoteDescription) {
+          for (const candidate of pendingCandidates) {
+            await peer.addIceCandidate(candidate);
+          }
+          pendingCandidates = [];
+        }
+      } catch (error) {
+        console.error(error);
+        statusEl.textContent = "Не удалось соединить видео.";
+      }
+    });
+
+    socket.on("partner-left", message => {
+      closePeer();
+      statusEl.textContent = message;
+      reportBtn.disabled = true;
+    });
+
+    startBtn.addEventListener("click", startSearch);
+
+    nextBtn.addEventListener("click", () => {
+      closePeer();
+      nextBtn.disabled = true;
+      reportBtn.disabled = true;
+      statusEl.textContent = "Ищем следующего собеседника…";
+      socket.emit("next");
+    });
+
+    reportBtn.addEventListener("click", () => {
+      const reason = prompt("Кратко укажи причину жалобы:");
+      if (reason) socket.emit("report", reason.slice(0, 300));
+    });
+
+    stopBtn.addEventListener("click", () => {
+      socket.emit("next");
+      closePeer();
+      if (localStream) localStream.getTracks().forEach(track => track.stop());
+      localStream = null;
+      localVideo.srcObject = null;
+      startBtn.disabled = false;
+      nextBtn.disabled = true;
+      reportBtn.disabled = true;
+      stopBtn.disabled = true;
+      statusEl.textContent = "Отключено.";
+    });
+  </script>
+</body>
+</html>
